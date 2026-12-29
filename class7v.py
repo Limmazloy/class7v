@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-# class7v.py — сайт 7В: фото и JSON в Cloudinary
+# class7v.py — сайт 7В: Cloudinary, очередь загрузки фото
 # pip install fastapi uvicorn python-multipart cloudinary requests
 
 import os
 import json
+import time
 from datetime import datetime
 from typing import List
 
@@ -11,7 +12,6 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import HTMLResponse
 import cloudinary
 import cloudinary.uploader
-import cloudinary.api
 import requests
 
 app = FastAPI(title="7В — лучшие моменты")
@@ -46,9 +46,6 @@ def load_teacher_text() -> str:
             pass
     return TEACHER_TEXT
 
-def cloud_url(public_id: str) -> str:
-    return cloudinary.CloudinaryResource(public_id).build_url(secure=True)
-
 def save_json_cloud(name: str, data):
     if not CLOUD_OK:
         return
@@ -71,7 +68,7 @@ def load_json_cloud(name: str, default):
         r = requests.get(
             f"https://res.cloudinary.com/{CLOUD_NAME}/raw/upload/{name}",
             timeout=8,
-            params={"v": int(datetime.now().timestamp())},
+            params={"v": int(time.time())},
         )
         if r.status_code == 200 and r.text.strip():
             return json.loads(r.text)
@@ -268,6 +265,8 @@ function fireworks(){
 
 function getCode(){ return (document.getElementById('admin-code').value||'').trim(); }
 
+let uploadQueue = Promise.resolve();
+
 function loadTop(){
   fetch('/api/top').then(r=>r.json()).then(data=>{
     const slots=data.slots||['','','',''];
@@ -280,22 +279,26 @@ function loadTop(){
   });
 }
 
-async function setTop(slot, input){
+function setTop(slot, input){
   const file=input.files[0];
   if(!file) return;
   const code=getCode();
   if(!code){ alert('Введи код админа в поле сверху'); return; }
-  const fd=new FormData();
-  fd.append('file', file);
-  fd.append('slot', slot);
-  fd.append('code', code);
-  const r=await fetch('/api/top',{method:'POST',body:fd});
-  if(r.ok){ loadTop(); }
-  else {
-    let msg='Ошибка';
-    try{ const d=await r.json(); msg=d.detail||msg; }catch(e){}
-    alert(msg);
-  }
+  uploadQueue = uploadQueue.then(async () => {
+    const fd=new FormData();
+    fd.append('file', file);
+    fd.append('slot', slot);
+    fd.append('code', code);
+    try {
+      const r=await fetch('/api/top',{method:'POST',body:fd});
+      if(r.ok){ loadTop(); }
+      else {
+        let msg='Ошибка';
+        try{ const d=await r.json(); msg=d.detail||msg; }catch(e){}
+        alert(msg);
+      }
+    } catch(e){ alert('Ошибка сети: ' + e); }
+  });
 }
 
 async function addWish(){
