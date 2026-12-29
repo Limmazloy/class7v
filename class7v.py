@@ -1,48 +1,49 @@
 #!/usr/bin/env python3
-# class7v.py — сайт класса 7В
-# pip install fastapi uvicorn python-multipart
+# class7v.py — сайт класса 7В (Cloudinary для фото + JSON в облаке через keyvalue.immanuel.co)
+# pip install fastapi uvicorn python-multipart cloudinary requests
 
 import os
 import json
-import shutil
 import html as html_lib
 from datetime import datetime
 from typing import List
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
+import cloudinary
+import cloudinary.uploader
+import requests
 
 app = FastAPI(title="7В — лучшие моменты")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
-TOP_FILE = os.path.join(BASE_DIR, "top4.json")
-WISHES_FILE = os.path.join(BASE_DIR, "wishes.json")
 TEACHER_FILE = os.path.join(BASE_DIR, "teacher_text.txt")
-os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
-
+CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME", "")
+CLOUD_KEY = os.getenv("CLOUDINARY_API_KEY", "")
+CLOUD_SECRET = os.getenv("CLOUDINARY_API_SECRET", "")
 ADMIN_CODE = os.getenv("ADMIN_CODE", "7v-admin")
+
+# бесплатный KV-сервис для хранения JSON (wishes и top4)
+KV_BASE = os.getenv("KV_BASE", "https://keyvalue.immanuel.co/api/KeyVal")
+KV_KEY_TOP = os.getenv("KV_KEY_TOP", "7v_top4")
+KV_KEY_WISHES = os.getenv("KV_KEY_WISHES", "7v_wishes")
+
+if CLOUD_NAME and CLOUD_KEY and CLOUD_SECRET:
+    cloudinary.config(
+        cloud_name=CLOUD_NAME,
+        api_key=CLOUD_KEY,
+        api_secret=CLOUD_SECRET,
+        secure=True,
+    )
+    CLOUD_OK = True
+else:
+    CLOUD_OK = False
 
 TEACHER_TEXT = (
     "7 в - очень крутые! Звонкие, быстрые, смелые и очень веселые! "
     "В любой непонятной ситуации - сделают, потом подумаем вместе;) люблю вас!"
 )
-
-def load_json(path, default):
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
-
-def save_json(path, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
 
 def load_teacher_text() -> str:
     if os.path.exists(TEACHER_FILE):
@@ -55,17 +56,42 @@ def load_teacher_text() -> str:
             pass
     return TEACHER_TEXT
 
+def kv_get(key: str, default):
+    try:
+        r = requests.get(f"{KV_BASE}/GetValue/{key}", timeout=8)
+        if r.status_code == 200:
+            txt = r.text.strip().strip('"')
+            if not txt or txt in ("null", "None"):
+                return default
+            return json.loads(txt)
+    except Exception:
+        pass
+    return default
+
+def kv_set(key: str, data):
+    try:
+        requests.post(
+            f"{KV_BASE}/UpdateValue/{key}",
+            json=json.dumps(data, ensure_ascii=False),
+            timeout=8,
+        )
+    except Exception:
+        pass
+
 def save_image(file: UploadFile) -> str:
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(400, "Нужна картинка")
-    ext = os.path.splitext(file.filename or "")[1].lower() or ".jpg"
-    if ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
-        ext = ".jpg"
-    name = f"{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}{ext}"
-    path = os.path.join(UPLOAD_DIR, name)
-    with open(path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
-    return f"/uploads/{name}"
+    if CLOUD_OK:
+        try:
+            res = cloudinary.uploader.upload(
+                file.file,
+                folder="class7v",
+                resource_type="image",
+            )
+            return res["secure_url"]
+        except Exception as e:
+            raise HTTPException(500, f"Cloudinary: {e}")
+    raise HTTPException(500, "Cloudinary не настроен (CLOUDINARY_*)")
 
 def check_admin(code: str):
     if code != ADMIN_CODE:
@@ -77,7 +103,7 @@ async def index():
 
 @app.get("/api/top")
 async def get_top():
-    return load_json(TOP_FILE, {"slots": ["", "", "", ""]})
+    return kv_get(KV_KEY_TOP, {"slots": ["", "", "", ""]})
 
 @app.post("/api/top")
 async def set_top(file: UploadFile = File(...), slot: int = Form(...), code: str = Form(...)):
@@ -85,22 +111,16 @@ async def set_top(file: UploadFile = File(...), slot: int = Form(...), code: str
     if slot < 0 or slot > 3:
         raise HTTPException(400, "slot 0..3")
     url = save_image(file)
-    data = load_json(TOP_FILE, {"slots": ["", "", "", ""]})
+    data = kv_get(KV_KEY_TOP, {"slots": ["", "", "", ""]})
     if "slots" not in data or len(data["slots"]) != 4:
         data["slots"] = ["", "", "", ""]
-    old = data["slots"][slot]
     data["slots"][slot] = url
-    save_json(TOP_FILE, data)
-    if old:
-        try:
-            os.remove(os.path.join(BASE_DIR, old.lstrip("/")))
-        except Exception:
-            pass
+    kv_set(KV_KEY_TOP, data)
     return data
 
 @app.get("/api/wishes")
 async def get_wishes():
-    return load_json(WISHES_FILE, [])
+    return kv_get(KV_KEY_WISHES, [])
 
 @app.post("/api/wishes")
 async def add_wish(name: str = Form(...), text: str = Form(...)):
@@ -108,7 +128,7 @@ async def add_wish(name: str = Form(...), text: str = Form(...)):
     text = text.strip()[:500]
     if not name or not text:
         raise HTTPException(400, "Заполни имя и пожелание")
-    items: List[dict] = load_json(WISHES_FILE, [])
+    items: List[dict] = kv_get(KV_KEY_WISHES, [])
     item = {
         "id": (items[0]["id"] + 1) if items else 1,
         "name": name,
@@ -116,17 +136,17 @@ async def add_wish(name: str = Form(...), text: str = Form(...)):
         "created": datetime.now().isoformat(timespec="seconds"),
     }
     items.insert(0, item)
-    save_json(WISHES_FILE, items)
+    kv_set(KV_KEY_WISHES, items)
     return item
 
 @app.delete("/api/wishes/{item_id}")
 async def del_wish(item_id: int, code: str):
     check_admin(code)
-    items: List[dict] = load_json(WISHES_FILE, [])
+    items: List[dict] = kv_get(KV_KEY_WISHES, [])
     new = [x for x in items if x.get("id") != item_id]
     if len(new) == len(items):
         raise HTTPException(404, "не найдено")
-    save_json(WISHES_FILE, new)
+    kv_set(KV_KEY_WISHES, new)
     return {"ok": True}
 
 HTML = r"""
