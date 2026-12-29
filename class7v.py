@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# class7v.py — сайт 7В: поле кода админа на странице (без prompt)
+# class7v.py — сайт 7В: фото и JSON в Cloudinary
 # pip install fastapi uvicorn python-multipart cloudinary requests
 
 import os
@@ -11,6 +11,7 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import HTMLResponse
 import cloudinary
 import cloudinary.uploader
+import cloudinary.api
 import requests
 
 app = FastAPI(title="7В — лучшие моменты")
@@ -22,9 +23,6 @@ CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME", "")
 CLOUD_KEY = os.getenv("CLOUDINARY_API_KEY", "")
 CLOUD_SECRET = os.getenv("CLOUDINARY_API_SECRET", "")
 ADMIN_CODE = os.getenv("ADMIN_CODE", "7v-admin")
-KV_BASE = os.getenv("KV_BASE", "https://keyvalue.immanuel.co/api/KeyVal")
-KV_KEY_TOP = os.getenv("KV_KEY_TOP", "7v_top4")
-KV_KEY_WISHES = os.getenv("KV_KEY_WISHES", "7v_wishes")
 
 if CLOUD_NAME and CLOUD_KEY and CLOUD_SECRET:
     cloudinary.config(cloud_name=CLOUD_NAME, api_key=CLOUD_KEY, api_secret=CLOUD_SECRET, secure=True)
@@ -48,29 +46,44 @@ def load_teacher_text() -> str:
             pass
     return TEACHER_TEXT
 
-def kv_get(key: str, default):
+def cloud_url(public_id: str) -> str:
+    return cloudinary.CloudinaryResource(public_id).build_url(secure=True)
+
+def save_json_cloud(name: str, data):
+    if not CLOUD_OK:
+        return
     try:
-        r = requests.get(f"{KV_BASE}/GetValue/{key}", timeout=8)
-        if r.status_code == 200:
-            txt = r.text.strip().strip('"')
-            if not txt or txt in ("null", "None"):
-                return default
-            return json.loads(txt)
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        cloudinary.uploader.upload(
+            payload,
+            public_id=name,
+            resource_type="raw",
+            overwrite=True,
+            invalidate=True,
+        )
+    except Exception as e:
+        print("[cloud save_json]", e)
+
+def load_json_cloud(name: str, default):
+    if not CLOUD_OK:
+        return default
+    try:
+        r = requests.get(
+            f"https://res.cloudinary.com/{CLOUD_NAME}/raw/upload/{name}",
+            timeout=8,
+            params={"v": int(datetime.now().timestamp())},
+        )
+        if r.status_code == 200 and r.text.strip():
+            return json.loads(r.text)
     except Exception:
         pass
     return default
-
-def kv_set(key: str, data):
-    try:
-        requests.post(f"{KV_BASE}/UpdateValue/{key}", json=json.dumps(data, ensure_ascii=False), timeout=8)
-    except Exception:
-        pass
 
 def save_image(file: UploadFile) -> str:
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(400, "Нужна картинка")
     if not CLOUD_OK:
-        raise HTTPException(500, "Cloudinary не настроен (CLOUDINARY_*)")
+        raise HTTPException(500, "Cloudinary не настроен")
     try:
         res = cloudinary.uploader.upload(file.file, folder="class7v", resource_type="image")
         return res["secure_url"]
@@ -87,7 +100,7 @@ async def index():
 
 @app.get("/api/top")
 async def get_top():
-    return kv_get(KV_KEY_TOP, {"slots": ["", "", "", ""]})
+    return load_json_cloud("class7v_top4", {"slots": ["", "", "", ""]})
 
 @app.post("/api/top")
 async def set_top(file: UploadFile = File(...), slot: int = Form(...), code: str = Form(...)):
@@ -95,16 +108,16 @@ async def set_top(file: UploadFile = File(...), slot: int = Form(...), code: str
     if slot < 0 or slot > 3:
         raise HTTPException(400, "slot 0..3")
     url = save_image(file)
-    data = kv_get(KV_KEY_TOP, {"slots": ["", "", "", ""]})
+    data = load_json_cloud("class7v_top4", {"slots": ["", "", "", ""]})
     if "slots" not in data or len(data["slots"]) != 4:
         data["slots"] = ["", "", "", ""]
     data["slots"][slot] = url
-    kv_set(KV_KEY_TOP, data)
+    save_json_cloud("class7v_top4", data)
     return data
 
 @app.get("/api/wishes")
 async def get_wishes():
-    return kv_get(KV_KEY_WISHES, [])
+    return load_json_cloud("class7v_wishes", [])
 
 @app.post("/api/wishes")
 async def add_wish(name: str = Form(...), text: str = Form(...)):
@@ -112,7 +125,7 @@ async def add_wish(name: str = Form(...), text: str = Form(...)):
     text = text.strip()[:500]
     if not name or not text:
         raise HTTPException(400, "Заполни имя и пожелание")
-    items: List[dict] = kv_get(KV_KEY_WISHES, [])
+    items: List[dict] = load_json_cloud("class7v_wishes", [])
     item = {
         "id": (items[0]["id"] + 1) if items else 1,
         "name": name,
@@ -120,17 +133,17 @@ async def add_wish(name: str = Form(...), text: str = Form(...)):
         "created": datetime.now().isoformat(timespec="seconds"),
     }
     items.insert(0, item)
-    kv_set(KV_KEY_WISHES, items)
+    save_json_cloud("class7v_wishes", items)
     return item
 
 @app.delete("/api/wishes/{item_id}")
 async def del_wish(item_id: int, code: str):
     check_admin(code)
-    items: List[dict] = kv_get(KV_KEY_WISHES, [])
+    items: List[dict] = load_json_cloud("class7v_wishes", [])
     new = [x for x in items if x.get("id") != item_id]
     if len(new) == len(items):
         raise HTTPException(404, "не найдено")
-    kv_set(KV_KEY_WISHES, new)
+    save_json_cloud("class7v_wishes", new)
     return {"ok": True}
 
 HTML = r"""
